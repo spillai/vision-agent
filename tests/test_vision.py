@@ -20,7 +20,7 @@ from PIL import Image
 
 from caption_memory import CaptionMemory
 from vision import CAMERA, FRAME_TOPIC, MODELS_ATTRIBUTE, TOPIC, CameraVision
-from vlm import MODELS, ModelRate, session_request
+from vlm import MODELS, ModelRate, edge_target, session_request
 
 
 class CameraStream:
@@ -50,6 +50,10 @@ class TestVideoModels(unittest.IsolatedAsyncioTestCase):
         self.manual = {}
         self.dropped = set()
         self.provisioning_errors = 0
+        self.redirect = None
+        """A session.redirect the gateway sends in place of session.created."""
+        self.edge_refuses = False
+        self.paths = []
         self.probability = 0.0
         self.packets = asyncio.Queue()
         self.closed = asyncio.Queue()
@@ -57,9 +61,11 @@ class TestVideoModels(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_get("/ws", self.gateway)
         app.router.add_get("/ws/systemone", self.gateway)
+        app.router.add_get("/edge", self.gateway)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
+        self.server = server
         patches.enter_context(
             patch("vlm.GATEWAY", str(server.make_url("/ws").with_scheme("ws")))
         )
@@ -109,14 +115,32 @@ class TestVideoModels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed.call_count, 3)
 
     async def gateway(self, request):
-        self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+        edge = request.path == "/edge"
+        self.paths.append(request.path_qs)
+        # The edge takes the redirect's ticket; the key goes only to the gateway's host.
+        bearer = "Bearer ek_ticket" if edge else "Bearer test-key"
+        self.assertEqual(request.headers["Authorization"], bearer)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         create = await ws.receive_json()
         self.creates.append(create)
+        if (
+            self.redirect is not None
+            and request.path == "/ws"
+            and "edge" not in request.query
+        ):
+            await ws.send_json({"type": "session.redirect", **self.redirect})
+            return ws
+        if edge and self.edge_refuses:
+            await ws.send_json(
+                {"type": "error", "error_type": "capacity_error", "message": "Full."}
+            )
+            return ws
         model = create["model"]
         decision = model == MODELS["decision"]["id"]
-        self.assertEqual(request.path, "/ws/systemone" if decision else "/ws")
+        self.assertEqual(
+            request.path, "/ws/systemone" if decision else ("/edge" if edge else "/ws")
+        )
         if decision:
             self.assertNotIn("version", create)
         else:
@@ -585,6 +609,51 @@ class TestVideoModels(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertEqual(len(self.creates), 2)
         self.assertEqual(self.creates[0], self.creates[1])
+
+    def redirect_to(self, url):
+        gateway = str(self.server.make_url("/ws").with_scheme("ws"))
+        self.redirect = {
+            "url": url,
+            "client_secret": "ek_ticket",
+            "fallback": f"{gateway}?edge=none",
+            "edge": "us-west",
+        }
+
+    async def active(self, model):
+        await self.vision.configure(model, True, "")
+        async with ceil_timeout(4):
+            while self.vision.status()["models"][model] != "active":
+                await asyncio.sleep(0.01)
+
+    async def test_a_redirect_opens_the_same_session_on_the_edge_with_its_ticket(self):
+        self.redirect_to(str(self.server.make_url("/edge").with_scheme("ws")))
+        await self.active("objects")
+        self.assertEqual(self.paths, ["/ws", "/edge"])
+        self.assertEqual(self.creates[0], self.creates[1])
+
+    async def test_an_edge_that_refuses_hands_over_to_the_fallback_with_the_key(self):
+        self.redirect_to(str(self.server.make_url("/edge").with_scheme("ws")))
+        self.edge_refuses = True
+        await self.active("objects")
+        self.assertEqual(self.paths, ["/ws", "/edge", "/ws?edge=none"])
+
+    async def test_an_unreachable_edge_hands_over_to_the_fallback(self):
+        self.redirect_to("ws://127.0.0.1:9/edge")
+        await self.active("objects")
+        self.assertEqual(self.paths, ["/ws", "/ws?edge=none"])
+
+    def test_a_fallback_off_the_gateways_host_is_never_given_the_key(self):
+        target = edge_target(
+            {
+                "url": "wss://edge.example/v1/ws",
+                "client_secret": "ek",
+                "fallback": "wss://evil.example/v1/ws",
+            },
+            "wss://gateway.vlm.run/v1/ws",
+        )
+        self.assertEqual(
+            (target.bearer, target.edge, target.fallback), ("ek", True, None)
+        )
 
     async def test_decision_requires_key(self):
         with patch.dict(os.environ, {"VLMRUN_API_KEY": ""}):

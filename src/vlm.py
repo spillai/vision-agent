@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 from typing import Literal
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -19,9 +20,12 @@ Model = Literal[
     "objects", "body", "hands", "text", "segments", "highlight", "caption", "decision"
 ]
 MODELS = json.loads(Path(__file__).with_name("video_models.json").read_text())
-# Request the gateway explicitly so the API key stays on this one host.
-GATEWAY = "wss://gateway.vlm.run/v1/ws?edge=none"
+# The gateway may hand a session to a nearer edge (session.redirect) with a single-use ticket: the API key itself is
+# only ever sent to this host, here or as the redirect's fallback.
+GATEWAY = "wss://gateway.vlm.run/v1/ws"
 DECISIONS_GATEWAY = "wss://gateway.vlm.run/v1/ws/systemone"
+# Seconds an edge has to open a session before the redirect's fallback is used.
+EDGE_OPEN_S = 10
 DEFAULT_FPS = 8
 MAX_INFLIGHT = 4
 
@@ -258,6 +262,31 @@ async def stream_frames(
             frames.get_nowait().finish()
 
 
+@dataclass(frozen=True)
+class Target:
+    """Where a session opens, and the bearer it shows: the gateway with the API key, or an edge with its ticket."""
+
+    url: str
+    bearer: str
+    edge: bool = False
+    fallback: str | None = None
+    """On an edge: the gateway URL that opens the session, with the API key, when the edge does not."""
+
+
+def same_host(url: str, gateway: str) -> bool:
+    return urlsplit(url).hostname == urlsplit(gateway).hostname
+
+
+def edge_target(redirect: dict, gateway: str) -> Target:
+    """The edge a ``session.redirect`` names; a fallback off the gateway's own host is dropped, never sent the key."""
+    fallback = redirect.get("fallback")
+    if not isinstance(fallback, str) or not same_host(fallback, gateway):
+        fallback = None
+    return Target(
+        redirect["url"], redirect["client_secret"], edge=True, fallback=fallback
+    )
+
+
 async def predictions(
     model: Model,
     prompt: str,
@@ -265,47 +294,78 @@ async def predictions(
     frames: asyncio.Queue[FrameRequest],
     rate: ModelRate,
 ) -> AsyncIterator[str]:
-    """Resolve each request with the reply to its JPEG. Honor the window negotiated on each socket."""
+    """Resolve each request with the reply to its JPEG. Honor the window negotiated on each socket.
+
+    A ``session.redirect`` reopens the same session on the edge it names, with its ticket; an edge that does not open
+    it hands over, once, to the redirect's fallback on the gateway, with the key.
+    """
     if model in ("decision", "caption") and key == "vlmrun":
         raise GatewayError(
             f"Set VLMRUN_API_KEY on the agent to use {MODELS[model]['label']}."
         )
     url = DECISIONS_GATEWAY if model == "decision" else GATEWAY
-    headers = {"Authorization": f"Bearer {key}"}
+    gateway = Target(url, key)
+    request = session_request(model, prompt)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as client:
         retried_provisioning = False
+        target = gateway
         while True:  # Renew the session when its provider lifetime expires.
-            async with client.ws_connect(url, headers=headers) as ws:
-                await ws.send_json(session_request(model, prompt))
-                reply = await event(ws, 15)
-                while reply["type"] == "session.queued":
-                    yield "queued"
-                    reply = await event(ws, 125)
-                if reply["type"] == "error":
-                    delay = reply.get("retry_after")
-                    if (
-                        not retried_provisioning
-                        and reply.get("error_type") == "model_provisioning_error"
-                        and type(delay) is int
-                        and delay >= 0
-                    ):
-                        retried_provisioning = True
-                        await ws.close()
-                        yield "starting"
-                        await asyncio.sleep(delay)
+            opened = False
+            headers = {"Authorization": f"Bearer {target.bearer}"}
+            try:
+                async with client.ws_connect(target.url, headers=headers) as ws:
+                    await ws.send_json(request)
+                    reply = await event(ws, EDGE_OPEN_S if target.edge else 15)
+                    while reply["type"] == "session.queued":
+                        yield "queued"
+                        reply = await event(ws, 125)
+                    if reply["type"] == "session.redirect" and not target.edge:
+                        target = edge_target(reply, url)
                         continue
-                    raise GatewayError(reply["message"])
-                if reply["type"] != "session.created":
-                    raise GatewayError("VLM Run did not open the requested session.")
-                retried_provisioning = False
-                rate.open(model, reply.get("max_fps"), reply.get("max_inflight", 1))
-                try:
-                    yield "active"
-                    await stream_frames(
-                        ws, model, prompt, frames, rate, reply["max_frame_bytes"]
-                    )
-                finally:
-                    if not ws.closed:
-                        with suppress(aiohttp.ClientConnectionError):
-                            await ws.send_json({"type": "session.close"})
+                    if reply["type"] == "error":
+                        delay = reply.get("retry_after")
+                        if (
+                            not target.edge
+                            and not retried_provisioning
+                            and reply.get("error_type") == "model_provisioning_error"
+                            and type(delay) is int
+                            and delay >= 0
+                        ):
+                            retried_provisioning = True
+                            await ws.close()
+                            yield "starting"
+                            await asyncio.sleep(delay)
+                            continue
+                        raise GatewayError(reply["message"])
+                    if reply["type"] != "session.created":
+                        raise GatewayError(
+                            "VLM Run did not open the requested session."
+                        )
+                    opened, retried_provisioning = True, False
+                    rate.open(model, reply.get("max_fps"), reply.get("max_inflight", 1))
+                    try:
+                        yield "active"
+                        await stream_frames(
+                            ws, model, prompt, frames, rate, reply["max_frame_bytes"]
+                        )
+                    finally:
+                        if not ws.closed:
+                            with suppress(aiohttp.ClientConnectionError):
+                                await ws.send_json({"type": "session.close"})
+            except (aiohttp.ClientError, asyncio.TimeoutError, GatewayError) as exc:
+                if not target.edge or opened:
+                    raise
+                if target.fallback is None:
+                    raise GatewayError(
+                        "VLM Run's edge did not open the session."
+                    ) from exc
+                logger.warning(
+                    "edge %s did not open the session (%s); falling back",
+                    target.url,
+                    exc,
+                )
+                target = Target(target.fallback, key)
+                continue
+            # The session ended (its lifetime ran out): a new one starts at the gateway, which may redirect again.
+            target = gateway
             yield "starting"
